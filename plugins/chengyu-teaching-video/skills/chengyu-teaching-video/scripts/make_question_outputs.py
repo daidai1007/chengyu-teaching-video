@@ -20,6 +20,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--requested", required=True, action="store_true", help="用户明确要求题目")
     return parser.parse_args()
 
 
@@ -51,7 +52,7 @@ def safe_stem(text: str) -> str:
 
 
 def load_job(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     items = data.get("items")
     questions = data.get("questions")
     if not isinstance(items, list) or len(items) not in {2, 3, 4}:
@@ -156,7 +157,7 @@ def draw_question_card(job: dict) -> Image.Image:
 def main() -> None:
     args = parse_args()
     job = load_job(args.input)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=False)
     idiom_stem = safe_stem("_".join(str(item["idiom"]) for item in job["items"]))
     text = build_copyable_text(job)
     txt_path = args.output_dir / f"题目可复制_{idiom_stem}.txt"

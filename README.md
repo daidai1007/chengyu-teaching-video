@@ -21,7 +21,7 @@ plugins/chengyu-teaching-video/
 ## 运行环境
 
 - Python 3.10 或更高版本
-- FFmpeg，并已加入系统 `PATH`
+- FFmpeg（加入 `PATH` 或使用 `--ffmpeg` 指定绝对路径）
 - Python 依赖：`numpy`、`opencv-python`、`Pillow`
 - Windows 默认使用宋体和微软雅黑；Linux/macOS 建议安装 Noto CJK 字体
 
@@ -36,7 +36,7 @@ python -m pip install -r plugins/chengyu-teaching-video/requirements.txt
 仓库推送到 GitHub 后，使用仓库地址添加市场：
 
 ```powershell
-codex plugin marketplace add https://github.com/<你的GitHub用户名>/chengyu-teaching-video.git
+codex plugin marketplace add https://github.com/daidai1007/chengyu-teaching-video.git
 ```
 
 然后在 Codex 的插件目录中安装 `chengyu-teaching-video`。安装完成后可这样调用：
@@ -48,4 +48,11 @@ codex plugin marketplace add https://github.com/<你的GitHub用户名>/chengyu-
 ## 输出说明
 
 默认写入用户指定的输出目录；未指定时写入当前工作区的 `output/`。具体输入字段与排版规则见 skill 内的 `references/`。
+
+## 0.2 使用要点
+
+- 按实际栏数预检排版。先确认背景和故事，再生成动画；默认提供教学文案，做题文件只按明确要求另生成。
+- 视频合成使用全新目录，严格校验每栏 90 张源帧及最终解码结果。新目录不能是已存在的课程目录。
+- 现片核对可直接运行 `python scripts/scene_audit.py --input job.json --video clip.mp4 --output-dir qa-new`（在技能目录运行，传入实际文件路径）。输出五时点图、首中末帧和 JSON，静止或风格指标告警不代表词义不符。
+- 使用前阅读 [技能流程](plugins/chengyu-teaching-video/skills/chengyu-teaching-video/SKILL.md)。人工逐栏复审词义、背景、动作、画风，成片确认和替换分别授权。
 

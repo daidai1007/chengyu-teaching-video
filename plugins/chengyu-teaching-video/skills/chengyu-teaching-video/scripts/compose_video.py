@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
+import os
+import tempfile
+from functools import lru_cache
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
-import cv2
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
@@ -57,13 +57,15 @@ LAYOUTS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True, type=Path)
-    parser.add_argument("--panel-frames", required=True, type=Path)
-    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--panel-frames", type=Path)
+    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--ffmpeg", type=Path, help="FFmpeg 可执行文件绝对路径")
+    parser.add_argument("--output-dir", required=False, type=Path)
     return parser.parse_args()
 
 
 def load_job(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     items = data.get("items")
     if not isinstance(items, list) or len(items) not in {2, 3, 4}:
         raise ValueError("items 必须包含两至四个成语。")
@@ -89,9 +91,10 @@ def choose_font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont:
         path = Path(candidate)
         if path.exists():
             return ImageFont.truetype(str(path), size)
-    return ImageFont.load_default(size=size)
+    raise FileNotFoundError(f"缺少指定字体: {candidates[0]}")
 
 
+@lru_cache(maxsize=64)
 def title_font(size: int) -> ImageFont.FreeTypeFont:
     return choose_font(
         [
@@ -103,6 +106,7 @@ def title_font(size: int) -> ImageFont.FreeTypeFont:
     )
 
 
+@lru_cache(maxsize=64)
 def meta_font(size: int) -> ImageFont.FreeTypeFont:
     return choose_font(
         [
@@ -115,6 +119,7 @@ def meta_font(size: int) -> ImageFont.FreeTypeFont:
     )
 
 
+@lru_cache(maxsize=64)
 def body_font(size: int) -> ImageFont.FreeTypeFont:
     return choose_font(
         [
@@ -162,7 +167,7 @@ def fit_body(
     for size in range(max_size, min_size - 1, -1):
         font = body_font(size)
         lines = wrap_tokens(draw, text, font, ART_WIDTH)
-        if len(lines) == 1:
+        if len(lines) == 1 and draw.textlength(text,font=font) <= ART_WIDTH:
             return font, lines
     font = body_font(min_size)
     return font, wrap_tokens(draw, text, font, ART_WIDTH)
@@ -204,7 +209,7 @@ def draw_title_row(
     for index, ((text, font, stroke), (width, height, bbox)) in enumerate(zip(parts, metrics)):
         draw_y = y + (line_height - height) / 2 - bbox[1]
         draw.text(
-            (x, draw_y),
+            (x - bbox[0], draw_y),
             text,
             fill=INK,
             font=font,
@@ -224,18 +229,15 @@ def discover_sequence(folder: Path) -> list[Path]:
         for p in folder.iterdir()
         if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
     )
-    if not paths:
-        raise FileNotFoundError(f"目录中没有画面文件：{folder}")
+    if [p.name for p in paths] != [f"{i:03d}.png" for i in range(FRAME_COUNT)]:
+        raise ValueError(f"{folder} 需要连续的 000.png 至 089.png，不能补静帧")
     return paths
 
 
 def sequence_frame(paths: list[Path], frame_index: int) -> Image.Image:
-    if len(paths) == 1:
-        selected = paths[0]
-    else:
-        selected_index = int(round(frame_index * (len(paths) - 1) / (FRAME_COUNT - 1)))
-        selected = paths[min(selected_index, len(paths) - 1)]
-    with Image.open(selected) as image:
+    if len(paths) != FRAME_COUNT:
+        raise ValueError("帧数不是90")
+    with Image.open(paths[frame_index]) as image:
         return image.convert("RGB").copy()
 
 
@@ -260,7 +262,7 @@ def render_frame(job: dict, sequences: list[list[Path]], frame_index: int) -> Im
         )
         font, lines = fit_body(
             draw,
-            str(item["meaning"]),
+            caption(item),
             layout["body_max"],
             layout["body_min"],
         )
@@ -268,7 +270,7 @@ def render_frame(job: dict, sequences: list[list[Path]], frame_index: int) -> Im
         if len(lines) > 1 and body_y + len(lines) * line_height > image_y - 4:
             raise ValueError(f"释义无法在标题与插画之间安全排入：{item['idiom']}")
         for line_index, line in enumerate(lines):
-            draw.text((LEFT, body_y + line_index * line_height), line, fill=INK, font=font)
+            draw.text((LEFT, body_y + line_index * line_height), line, fill=INK, font=font, anchor="lt")
 
         panel = sequence_frame(sequences[index], frame_index)
         panel = ImageOps.fit(
@@ -282,141 +284,103 @@ def render_frame(job: dict, sequences: list[list[Path]], frame_index: int) -> Im
         if index < item_count - 1:
             separator_y = image_y + image_height + 11
             draw.line(
-                (LEFT, separator_y, LEFT + ART_WIDTH, separator_y),
+                (LEFT, separator_y, LEFT + ART_WIDTH - 1, separator_y),
                 fill=INK,
                 width=SEPARATOR_WIDTH,
             )
     return canvas
 
 
-def video_codec(path: Path) -> str:
-    capture = cv2.VideoCapture(str(path))
-    value = int(capture.get(cv2.CAP_PROP_FOURCC))
-    capture.release()
-    return "".join(chr((value >> (8 * index)) & 0xFF) for index in range(4)).strip("\x00")
+def caption(item):
+    return re.sub(r"\s+", "", str(item.get("display_meaning", item["meaning"]))).replace("侧重侧重","侧重")
 
 
-def write_video(job: dict, sequences: list[list[Path]], output: Path) -> list[Image.Image]:
-    # Media Foundation can report success but fail to create files whose temporary
-    # names contain CJK characters, so keep the transient names ASCII-only.
-    direct_temp = output.with_name("_chengyu_h264_temp.mp4")
-    fallback_temp = output.with_name("_chengyu_mpeg4_temp.mp4")
-    for temp in (direct_temp, fallback_temp):
-        if temp.exists():
-            temp.unlink()
+def preflight(job):
+    draw = ImageDraw.Draw(Image.new("RGB", (WIDTH, HEIGHT)))
+    ly = LAYOUTS[len(job["items"])]
+    problems = []
+    for n,item in enumerate(job["items"], 1):
+        try:
+            draw_title_row(draw,item,TOP,ly["idiom_size"],ly["meta_size"])
+            content = caption(item)
+            font, lines = fit_body(draw,content,ly["body_max"],ly["body_min"])
+            if (not content or len(lines) != 1 or draw.textlength(content,font=font) > ART_WIDTH or
+                    draw.textbbox((0,0),content,font=font,anchor="lt")[3] > ly["image_offset"]-ly["body_offset"]-4):
+                raise ValueError(f"请核对 display_meaning；原文保留，建议最多 {ART_WIDTH//ly['body_min']} 个全角字")
+        except ValueError as exc:
+            problems.append(f"第{n}栏 {item['idiom']}：{exc}")
+    return problems
 
-    # On Windows, Media Foundation provides the built-in H.264 encoder and avoids
-    # OpenCV/FFmpeg builds that depend on a mismatched OpenH264 DLL.
-    writer = cv2.VideoWriter(
-        str(direct_temp),
-        cv2.CAP_MSMF if hasattr(cv2, "CAP_MSMF") else cv2.CAP_ANY,
-        cv2.VideoWriter_fourcc(*"H264"),
-        FPS,
-        (WIDTH, HEIGHT),
-    )
-    if not writer.isOpened():
-        writer.release()
-        writer = cv2.VideoWriter(
-            str(direct_temp),
-            cv2.VideoWriter_fourcc(*"avc1"),
-            FPS,
-            (WIDTH, HEIGHT),
-        )
-    direct_h264 = writer.isOpened()
-    if not direct_h264:
-        writer.release()
-        writer = cv2.VideoWriter(
-            str(fallback_temp),
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            FPS,
-            (WIDTH, HEIGHT),
-        )
-        if not writer.isOpened():
-            raise RuntimeError("无法创建临时视频。")
 
-    qa_frames: list[Image.Image] = []
+def require_review(job):
+    r = job.get("review") or {}
+    if (not job.get("course_id") or r.get("course_id") != job["course_id"] or
+            r.get("background_story_approved") is not True or not isinstance(r.get("evidence"),str)
+            or not r["evidence"].strip()):
+        raise ValueError("缺少当前组背景故事的明确用户通过记录，停止合成")
+
+
+def ffmpeg_path():
+    options = [os.environ.get("IMAGEIO_FFMPEG_EXE"),shutil.which("ffmpeg")]
     try:
-        for frame_index in range(FRAME_COUNT):
-            frame = render_frame(job, sequences, frame_index)
-            if frame_index in {0, 45, 89}:
-                qa_frames.append(frame.copy())
-            bgr = cv2.cvtColor(np.asarray(frame), cv2.COLOR_RGB2BGR)
-            writer.write(bgr)
-    finally:
-        writer.release()
-
-    if output.exists():
-        output.unlink()
-    if direct_h264:
-        direct_temp.replace(output)
-    else:
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise RuntimeError("当前 OpenCV 不支持H.264，且未找到 ffmpeg；请安装 FFmpeg 并加入 PATH。")
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-i",
-                str(fallback_temp),
-                "-an",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-r",
-                str(FPS),
-                "-frames:v",
-                str(FRAME_COUNT),
-                "-movflags",
-                "+faststart",
-                str(output),
-            ],
-            check=True,
-        )
-        fallback_temp.unlink(missing_ok=True)
-
-    codec = video_codec(output).lower()
-    if codec not in {"avc1", "h264", "x264"}:
-        raise RuntimeError(f"输出编码不是H.264：{codec}")
-    return qa_frames
+        import imageio_ffmpeg
+        options.append(imageio_ffmpeg.get_ffmpeg_exe())
+    except (RuntimeError, ImportError):
+        pass
+    for option in options:
+        if option and Path(option).is_file():
+            return str(option)
+    raise FileNotFoundError("未找到 FFmpeg；请配置 IMAGEIO_FFMPEG_EXE")
 
 
-def save_contact_sheet(frames: list[Image.Image], path: Path) -> None:
-    thumb_size = (270, 480)
-    sheet = Image.new("RGB", (thumb_size[0] * len(frames), thumb_size[1]), (238, 238, 234))
-    for index, frame in enumerate(frames):
-        sheet.paste(frame.resize(thumb_size, Image.Resampling.LANCZOS), (index * thumb_size[0], 0))
-    sheet.save(path, quality=94)
+def encode(frames, path):
+    command = [ffmpeg_path(), "-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
+               "-threads", "3", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
+        for frame in frames:
+            if frame.mode!="RGB" or frame.size!=(WIDTH, HEIGHT):
+                raise ValueError("RGB frame size")
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError("FFmpeg H.264 编码失败")
 
 
-def main() -> None:
+def main():
     args = parse_args()
     job = load_job(args.input)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    sequences = [
-        discover_sequence(args.panel_frames / str(index))
-        for index in range(1, len(job["items"]) + 1)
-    ]
-    default_stem = "成语教学_" + "_".join(item["idiom"] for item in job["items"])
-    stem = safe_stem(str(job.get("output_stem") or default_stem))
-    output = args.output_dir / f"{stem}.mp4"
-    qa_frames = write_video(job, sequences, output)
-    save_contact_sheet(qa_frames, args.output_dir / f"{stem}_逐帧检查.jpg")
+    problems = preflight(job)
+    if problems:
+        raise SystemExit("\n".join(problems))
+    if args.preflight_only:
+        print("排版预检通过")
+        return
+    require_review(job)
+    if args.ffmpeg:
+        if not args.ffmpeg.is_absolute() or not args.ffmpeg.is_file():
+            raise FileNotFoundError(args.ffmpeg)
+        os.environ["IMAGEIO_FFMPEG_EXE"] = str(args.ffmpeg)
+    if not args.panel_frames or not args.output_dir:
+        raise ValueError("缺少帧目录或新输出目录")
+    if args.output_dir.exists():
+        raise FileExistsError(args.output_dir)
+    seq = [discover_sequence(args.panel_frames / str(i+1)) for i in range(len(job["items"]))]
+    default = str(job.get("category","成语"))+"教学_"+"_".join(x["idiom"] for x in job["items"])
+    stem = safe_stem(str(job.get("output_stem") or default))
+    from scene_audit import inspect
+    args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output_dir.parent) as tmp:
+        dest = Path(tmp)/(stem+".mp4")
+        encode((render_frame(job,seq,i) for i in range(FRAME_COUNT)),dest)
+        report = inspect(dest, job, Path(tmp)/"QA")
+        if not report["motion_gate"]:
+            raise ValueError("检测到整栏静止或长时间停顿，请复核动作")
+        args.output_dir.mkdir()
+        (Path(tmp)/"QA").rename(args.output_dir/"QA")
+        dest.rename(args.output_dir/dest.name)
+    print(args.output_dir/dest.name)
 
-    capture = cv2.VideoCapture(str(output))
-    result = {
-        "output": str(output),
-        "width": int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
-        "height": int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-        "fps": float(capture.get(cv2.CAP_PROP_FPS)),
-        "frames": int(capture.get(cv2.CAP_PROP_FRAME_COUNT)),
-        "codec": video_codec(output),
-    }
-    capture.release()
-    result["duration"] = result["frames"] / result["fps"]
-    print(json.dumps(result, ensure_ascii=False, indent=2))
 
-
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
